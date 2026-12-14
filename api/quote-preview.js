@@ -1,12 +1,31 @@
 'use strict';
 const crypto=require('node:crypto');
-const {assemble,render}=require('../lib/noggin-quote');
+const {assemble,render,money}=require('../lib/noggin-quote');
 const TTL=900;
 const keyFor=id=>'noggin:quote-file:'+id;
 function authorized(incoming,configured) {
   if(typeof configured!=='string'||configured.length<24||typeof incoming!=='string') return false;
   const a=Buffer.from(incoming), b=Buffer.from('Bearer '+configured);
   return a.length===b.length&&crypto.timingSafeEqual(a,b);
+}
+
+function internationalPhone(value) {
+  if (typeof value !== 'string') return null;
+  const valueText=value.trim();
+  if (!/^(?:\+|00)[\d .()-]+$/.test(valueText)||valueText.includes('(0)')) return null;
+  const digits=valueText.replace(/^(?:\+|00)/,'').replace(/[^\d]/g,'');
+  if (!/^[1-9]\d{7,14}$/.test(digits)) return null;
+  if (digits.startsWith('44')&&!/^44[1-9]\d{9}$/.test(digits)) return null;
+  if (digits.startsWith('353')&&!/^353[1-9]\d{7,8}$/.test(digits)) return null;
+  return digits;
+}
+function staffChannel(d,q,env) {
+  const phone=internationalPhone(d.phone);
+  const allowed=internationalPhone(env.NOGGIN_QUOTE_STAFF_WHATSAPP);
+  if (!phone||!allowed||phone!==allowed||d.whatsAppRequested!==true)
+    return {channel:'outlook',whatsappUrl:null,attachPdfManually:false};
+  const message='STAFF TEST ONLY\n\nHi '+q.first+', it’s Kieran from Noggin. '+q.display+' for '+q.club+' comes to '+money(q.total)+' including delivery'+(q.vatBps?' and VAT':'')+'.\n\nI’ve attached the one-page quote so it’s easy to share. Here are all the designs: '+q.sheet+'\n\nIf you’re happy to go ahead, here’s the order form: '+q.orderForm+'\n\nThanks,\nKieran';
+  return {channel:'whatsapp',whatsappUrl:'https://wa.me/'+phone+'?text='+encodeURIComponent(message),attachPdfManually:true};
 }
 function handler({db,fetcher=fetch,env=process.env,random=()=>crypto.randomBytes(24).toString('hex')}) {
   return async (req,res)=>{
@@ -49,7 +68,7 @@ function handler({db,fetcher=fetch,env=process.env,random=()=>crypto.randomBytes
       let pdf;try {pdf=render(q,Buffer.concat(chunks));}catch(e){return res.status(422).json({error:e.message});}
       const id=random(); await db.set(keyFor(id),{pdf:pdf.toString('base64')},{ex:TTL});
       const url=new URL('/api/quote-preview',origin);url.searchParams.set('id',id);
-      return res.status(200).json({pdfUrl:url.href,expiresInSeconds:TTL,revisionKey:q.revisionKey,body:'STAFF TEST ONLY\n\n'+q.body,totalPence:q.total,orderForm:q.orderForm});
+      return res.status(200).json({pdfUrl:url.href,expiresInSeconds:TTL,revisionKey:q.revisionKey,body:'STAFF TEST ONLY\n\n'+q.body,totalPence:q.total,orderForm:q.orderForm,...staffChannel(d,q,env)});
     } catch {return res.status(503).json({error:'Could not create quote attachment. No draft was created by this endpoint.'});}
   };
 }
