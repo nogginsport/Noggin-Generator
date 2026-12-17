@@ -358,6 +358,8 @@ html,body{margin:0;min-height:100%;background:#0b0f0b;font-family:Arial,Helvetic
   const loadingTitle = root.querySelector('[data-loading-title]');
   let logoDataUrl = '';
   let logoMimeType = 'image/png';
+  let logoVersion = 0;
+  let awaitingColours = false;
   let loadingTimer = null;
 
   function setLoadingProgress(value){
@@ -511,6 +513,47 @@ html,body{margin:0;min-height:100%;background:#0b0f0b;font-family:Arial,Helvetic
   function rgbToHex(r,g,b){ return '#' + [r,g,b].map(v => v.toString(16).padStart(2,'0')).join('').toUpperCase(); }
   function distance(a,b){ return Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2]); }
 
+  function crestPalette(pixels,w,h){
+    const size=w*h;
+    const pixel=i=>[pixels[4*i],pixels[4*i+1],pixels[4*i+2]];
+    const visible=i=>pixels[4*i+3]>=160;
+    const edge=[];
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(x===0||y===0||x===w-1||y===h-1)edge.push(y*w+x);
+    // A uniform canvas background is usually repeated around the perimeter.
+    // Keep the same colour if it occurs inside the crest, disconnected from the edge.
+    const best=edge.filter(visible).map(i=>[i,edge.filter(j=>visible(j)&&distance(pixel(i),pixel(j))<29).length]).sort((a,b)=>b[1]-a[1])[0];
+    const background=new Uint8Array(size);
+    if(best?.[1]>=edge.length*.65){
+      const colour=pixel(best[0]), queue=[];
+      const visit=i=>{if(!background[i]&&visible(i)&&distance(pixel(i),colour)<34){background[i]=1;queue.push(i);}};
+      edge.forEach(visit);
+      for(let k=0;k<queue.length;k++){
+        const i=queue[k],x=i%w,y=Math.floor(i/w);
+        if(x)visit(i-1);if(x<w-1)visit(i+1);if(y)visit(i-w);if(y<h-1)visit(i+w);
+      }
+    }
+    const bins=new Map();
+    let count=0;
+    for(let i=0;i<size;i++){
+      if(!visible(i)||background[i])continue;
+      const rgb=pixel(i),key=rgb.map(c=>Math.floor(c/24)).join(',');
+      const b=bins.get(key)||{n:0,s:[0,0,0]};
+      b.n++;rgb.forEach((c,j)=>b.s[j]+=c);bins.set(key,b);count++;
+    }
+    const sorted=[...bins.values()].map(b=>({n:b.n,rgb:b.s.map(c=>Math.round(c/b.n))})).sort((a,b)=>b.n-a.n);
+    const centres=[];
+    for(const bin of sorted){
+      let m=centres.find(c=>distance(c.seed,bin.rgb)<45);
+      if(!m){m={seed:bin.rgb,n:0,s:[0,0,0]};centres.push(m);}
+      m.n+=bin.n;bin.rgb.forEach((c,j)=>m.s[j]+=c*bin.n);
+    }
+    centres.sort((a,b)=>b.n-a.n);
+    if(count<24||!centres[1]||centres[1].n<Math.max(12,count*.06))return null;
+    const selected=centres.slice(0,2).map(c=>c.s.map(s=>Math.round(s/c.n)));
+    if(distance(...selected)<50)return null;
+    return selected.map(x=>rgbToHex(...x));
+  }
+
   async function dominantColours(dataUrl){
     const img = new Image();
     img.src = dataUrl;
@@ -523,38 +566,47 @@ html,body{margin:0;min-height:100%;background:#0b0f0b;font-family:Arial,Helvetic
     const ctx = canvas.getContext('2d',{willReadFrequently:true});
     ctx.drawImage(img,0,0,canvas.width,canvas.height);
     const pixels = ctx.getImageData(0,0,canvas.width,canvas.height).data;
-    const bins = new Map();
-    for(let i=0;i<pixels.length;i+=4){
-      const r=pixels[i], g=pixels[i+1], b=pixels[i+2], a=pixels[i+3];
-      if(a<96 || (r>235 && g>235 && b>235)) continue;
-      const qr=Math.min(255,Math.round(r/32)*32), qg=Math.min(255,Math.round(g/32)*32), qb=Math.min(255,Math.round(b/32)*32);
-      const key=`${qr},${qg},${qb}`;
-      bins.set(key,(bins.get(key)||0)+1);
-    }
-    const ranked=[...bins.entries()].sort((x,y)=>y[1]-x[1]).map(([key])=>key.split(',').map(Number));
-    const first=ranked[0] || [11,45,107];
-    const second=ranked.find(c=>distance(c,first)>85) || ranked.find(c=>distance(c,first)>45) || [214,165,20];
-    return [rgbToHex(...first),rgbToHex(...second)];
+    return crestPalette(pixels,canvas.width,canvas.height);
   }
 
   logoInput.addEventListener('change', async () => {
     const file = logoInput.files && logoInput.files[0];
+    const version = ++logoVersion;
+    generate.disabled = true;
+    logoDataUrl = '';
+    awaitingColours = false;
+    detected.hidden = true;
+    concepts.hidden = true;
     if(!file) return;
     if(file.size > 15*1024*1024){ status.textContent='Please choose a logo smaller than 15MB.'; return; }
     fileName.textContent=file.name;
     logoInput.closest('.ncg__upload').classList.add('has-file');
     status.textContent='Reading your logo and finding its main colours…';
     logoMimeType=file.type || 'image/png';
-    logoDataUrl=await new Promise((resolve,reject)=>{ const reader=new FileReader(); reader.onload=()=>resolve(reader.result); reader.onerror=reject; reader.readAsDataURL(file); });
     try {
-      const [a,b]=await dominantColours(logoDataUrl);
+      const dataUrl=await new Promise((resolve,reject)=>{ const reader=new FileReader(); reader.onload=()=>resolve(reader.result); reader.onerror=reject; reader.readAsDataURL(file); });
+      const palette=await dominantColours(dataUrl);
+      if(version!==logoVersion)return;
+      logoDataUrl=dataUrl;
+      detected.hidden=false;
+      const heading=detected.querySelector('strong');
+      if(!palette){
+        heading.textContent='Review the crest colours';
+        for(const picker of [colourAInput,colourBInput])picker._hexInput.value='';
+        awaitingColours=true;
+        status.textContent='Two clear crest colours could not be detected. Choose both colours from the crest before generating.';
+        return;
+      }
+      const [a,b]=palette;
+      heading.textContent='Colours detected from your crest';
       colourAInput.value=a; colourBInput.value=b;
       colourAInput._hexInput.value=a;colourBInput._hexInput.value=b;
-      detected.hidden=false;
       renderControls();
       generate.disabled=false;
       status.textContent='';
-    } catch(error){ status.textContent='We could not read that image. Please try a PNG, JPG or WebP logo.'; }
+    } catch(error){
+      if(version===logoVersion)status.textContent='We could not read that image. Please try a PNG, JPG or WebP logo.';
+    }
   });
 
   function normaliseHex(value){
@@ -594,11 +646,21 @@ html,body{margin:0;min-height:100%;background:#0b0f0b;font-family:Arial,Helvetic
     colourBInput._hexInput.value=colourBInput.value.toUpperCase();
     renderControls();
   });
-  colourAInput.addEventListener('input',renderControls);
-  colourBInput.addEventListener('input',renderControls);
+  function mainColourChanged(){
+    if(awaitingColours){
+      const a=normaliseHex(colourAInput._hexInput.value),b=normaliseHex(colourBInput._hexInput.value);
+      if(!a||!b||a===b)return;
+      awaitingColours=false;
+      generate.disabled=!logoDataUrl;
+      status.textContent='';
+    }
+    if(logoDataUrl)renderControls();
+  }
+  colourAInput.addEventListener('input',mainColourChanged);
+  colourBInput.addEventListener('input',mainColourChanged);
 
   generate.addEventListener('click', async () => {
-    if(!logoDataUrl || !validateHexInputs()) return;
+    if(!logoDataUrl || awaitingColours || !validateHexInputs()) return;
     generate.disabled=true;
     results.innerHTML='';
     root.querySelector('[data-collection-ui]')?.remove();
